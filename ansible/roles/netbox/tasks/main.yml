@@ -80,6 +80,9 @@
     force: true
   notify: Restart NetBox services
 
+- name: Maintain LDAP login when enabled
+  ansible.builtin.import_tasks: ldap.yml
+
 - name: Link NetBox's fixed static root to persistent web storage
   ansible.builtin.file:
     src: /var/www/netbox/static

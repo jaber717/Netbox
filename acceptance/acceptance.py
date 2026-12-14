@@ -10,6 +10,7 @@ import re
 import ssl
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -113,15 +114,26 @@ def main() -> int:
         check(f"{service} service active", active(service))
 
     context = ssl._create_unverified_context()
+    # Anonymous access is disabled (LOGIN_REQUIRED), so the API must answer 403 in JSON.
     try:
         with urllib.request.urlopen("https://127.0.0.1/api/", context=context, timeout=10) as response:
-            api_ok = response.status == 200 and "application/json" in response.headers.get("Content-Type", "")
+            api_ok, api_detail = False, f"HTTP {response.status}: anonymous access allowed"
+    except urllib.error.HTTPError as exc:
+        api_ok = exc.code == 403 and "application/json" in exc.headers.get("Content-Type", "")
+        api_detail = f"HTTP {exc.code}"
     except Exception as exc:
         api_ok = False
         api_detail = str(exc)
-    else:
-        api_detail = "HTTP 200"
-    check("NetBox API over HTTPS", api_ok, api_detail)
+    check("NetBox API over HTTPS refuses anonymous access", api_ok, api_detail)
+
+    if Path("/etc/netbox/auth.py").exists():
+        ldap_verify = command(
+            "runuser", "-u", "netbox", "--", "/opt/netbox/venv/bin/python", "/opt/netbox/netbox/manage.py",
+            "shell", "-v", "0", "-c", "exec(open('/opt/netbox-company/ldap/verify.py').read())",
+        )
+        check("LDAP configuration and permissions", ldap_verify.returncode == 0,
+              (ldap_verify.stdout + ldap_verify.stderr).strip()[-2000:])
+        check("LDAP revocation timer enabled", command("systemctl", "is-enabled", "netbox-ldap-sync.timer").returncode == 0)
 
     try:
         with urllib.request.urlopen("https://127.0.0.1/static/netbox.css", context=context, timeout=10) as response:

@@ -1,0 +1,53 @@
+---
+# LDAP is enabled and configured only by ldap/enable-ldap.sh (state: /etc/netbox/auth.py).
+# Bootstrap, upgrade and re-runs only keep an enabled setup working.
+- name: Check whether LDAP is enabled
+  ansible.builtin.stat:
+    path: /etc/netbox/auth.py
+  register: ldap_flag
+
+- name: Check LDAP configuration and wheels
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /etc/netbox/ldap_config.py
+    - "{{ bundle_root }}/ldap/wheels/requirements.txt"
+  register: ldap_files
+  when: ldap_flag.stat.exists
+
+- name: Require LDAP configuration and wheels when LDAP is enabled
+  ansible.builtin.assert:
+    that: ldap_files.results | map(attribute='stat.exists') | min
+    fail_msg: LDAP is enabled but ldap_config.py or ldap/wheels is missing. Re-run ldap/enable-ldap.sh.
+  when: ldap_flag.stat.exists
+
+- name: Install pinned, hash-checked LDAP libraries
+  ansible.builtin.command:
+    argv:
+      - "/opt/netbox-{{ netbox.version }}/venv/bin/python"
+      - -m
+      - pip
+      - install
+      - --no-index
+      - --no-deps
+      - --require-hashes
+      - "--find-links={{ bundle_root }}/ldap/wheels"
+      - --requirement
+      - "{{ bundle_root }}/ldap/wheels/requirements.txt"
+  register: ldap_pip
+  changed_when: "'Successfully installed' in ldap_pip.stdout"
+  when: ldap_flag.stat.exists
+
+- name: Validate Python dependencies with LDAP libraries
+  ansible.builtin.command: "/opt/netbox-{{ netbox.version }}/venv/bin/python -m pip check"
+  changed_when: false
+  when: ldap_flag.stat.exists
+
+- name: Link LDAP configuration into the upstream tree
+  ansible.builtin.file:
+    src: /etc/netbox/ldap_config.py
+    dest: "/opt/netbox-{{ netbox.version }}/netbox/netbox/ldap_config.py"
+    state: link
+    force: true
+  notify: Restart NetBox services
+  when: ldap_flag.stat.exists

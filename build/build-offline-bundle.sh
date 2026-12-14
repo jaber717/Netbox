@@ -81,7 +81,7 @@ grep -q 'modules' "${RPM_ROOT}/modules/repodata/repomd.xml" || fail "modular rep
 BASE_PACKAGES=(
   ansible-core python3.12 python3.12-pip redis firewalld
   policycoreutils-python-utils python3-libselinux python3-firewall
-  rsync tar gzip openssl ca-certificates shadow-utils sudo curl
+  rsync tar gzip openssl ca-certificates shadow-utils sudo curl openldap
 )
 if [[ ! -f "${RPM_ROOT}/base/repodata/repomd.xml" ]]; then
   echo "Resolving non-modular RHEL package closure..."

@@ -1,0 +1,12 @@
+[Unit]
+Description=Revoke NetBox access for users removed from the AD team group
+After=netbox.service
+
+[Service]
+Type=oneshot
+User=netbox
+Group=netbox
+WorkingDirectory=/opt/netbox/netbox
+ExecStart=/opt/netbox/venv/bin/python /opt/netbox/netbox/manage.py shell -v 0 -c "exec(open('/opt/netbox-company/ldap/sync.py').read())"
+PrivateTmp=true
+NoNewPrivileges=true

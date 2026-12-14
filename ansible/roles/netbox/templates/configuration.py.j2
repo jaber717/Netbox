@@ -36,7 +36,11 @@ API_TOKEN_PEPPERS = {1: '{{ api_token_pepper_1 | replace("\\", "\\\\") | replace
 TIME_ZONE = '{{ server.timezone }}'
 MEDIA_ROOT = '/var/lib/netbox/media'
 SCRIPTS_ROOT = '/var/lib/netbox/scripts'
-LOGIN_REQUIRED = False
 MAINTENANCE_MODE = False
 
 CUSTOM_VALIDATORS = {{ ({'ipam.prefix': ['netbox_company.validators.legacy_environment_policy.EnvironmentPrefixValidator'], 'ipam.ipaddress': ['netbox_company.validators.legacy_environment_policy.EnvironmentIPAddressValidator']} if features.environment_validators else {}) | to_json }}
+
+# netbox-ldap
+import os
+if os.path.exists('/etc/netbox/auth.py'):
+    exec(open('/etc/netbox/auth.py').read())

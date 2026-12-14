@@ -1,0 +1,69 @@
+# Builds the LDAP wheels for RHEL 9 / Python 3.12, tests them in a clean EL9 runtime
+# against NetBox 4.6.9's own requirements, then commits them to the ldap branch.
+name: ldap-wheels
+on:
+  workflow_dispatch:
+  push:
+    branches: [ldap]
+    paths: ['.github/workflows/ldap-wheels.yml', 'ldap/build-requirements.txt', 'ldap/build-tools.txt']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: almalinux:9.6
+    steps:
+      - name: Install build tools
+        run: dnf -y -q install git gcc openldap-devel cyrus-sasl-devel openssl-devel python3.12 python3.12-devel python3.12-pip
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build wheels from hash-pinned inputs
+        run: |
+          python3.12 -m venv /tmp/build
+          /tmp/build/bin/pip install --require-hashes --no-deps -r ldap/build-tools.txt
+          /tmp/build/bin/pip wheel --require-hashes --no-deps --no-build-isolation \
+            --wheel-dir dist -r ldap/build-requirements.txt
+          cd dist
+          for w in *.whl; do
+            n="$(echo "$w" | cut -d- -f1 | tr _ -)"; v="$(echo "$w" | cut -d- -f2)"
+            echo "$n==$v --hash=sha256:$(sha256sum "$w" | cut -c1-64)"
+          done > requirements.txt
+          cat requirements.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: {name: ldap-wheels, path: dist/}
+
+  test:
+    needs: build
+    runs-on: ubuntu-24.04
+    container: almalinux:9.6
+    steps:
+      - name: Clean runtime (no compilers or -devel packages)
+        run: dnf -y -q install python3.12 python3.12-pip openldap tar
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: {name: ldap-wheels, path: wheels}
+      - name: Install into a NetBox 4.6.9 environment and check
+        run: |
+          curl -fsSL https://github.com/netbox-community/netbox/archive/refs/tags/v4.6.9.tar.gz | tar -xz
+          python3.12 -m venv /tmp/nb
+          /tmp/nb/bin/pip install -q -r netbox-4.6.9/requirements.txt
+          /tmp/nb/bin/pip install --no-index --no-deps --require-hashes --find-links wheels -r wheels/requirements.txt
+          /tmp/nb/bin/pip check
+          /tmp/nb/bin/python -c 'import ldap, django_auth_ldap.config; ldap.OPT_X_TLS_PROTOCOL_TLS1_2; print(ldap.__version__)'
+          for p in gcc openldap-devel; do if rpm -q "$p"; then echo "$p must not be installed"; exit 1; fi; done
+
+  commit:
+    needs: test
+    if: github.ref == 'refs/heads/ldap'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: {name: ldap-wheels, path: ldap/wheels}
+      - name: Commit wheels
+        run: |
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          git add ldap/wheels
+          git diff --cached --quiet || git commit -m "Add LDAP wheels for RHEL 9 / Python 3.12"
+          git push
