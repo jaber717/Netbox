@@ -2,77 +2,85 @@
 
 Only members of one AD security group (nested groups included) can log in.
 TLS is mandatory (389 + StartTLS, or 636 with `--ldaps`). The local break-glass
-admin keeps working.
+admin and local service accounts (for example `svc-panos`) are never reachable through AD.
 
-## Install
+## Commands
 
     git clone -b ldap https://github.com/jaber717/Netbox
-    sudo ./Netbox/ldap/enable-ldap.sh
+    sudo ./Netbox/ldap/enable-ldap.sh              # enable or reconfigure
+    sudo ./Netbox/ldap/enable-ldap.sh --test       # test one AD login (exit 0 = allowed)
+    sudo ./Netbox/ldap/enable-ldap.sh --status     # last sync (exit 1 = alert)
+    sudo ./Netbox/ldap/enable-ldap.sh --revoke USER    # emergency, works with AD down
+    sudo ./Netbox/ldap/enable-ldap.sh --unblock USER
+    sudo ./Netbox/ldap/enable-ldap.sh --disable
 
 Options: `--ldaps`, `--ca FILE` (default: system CA bundle).
-The script asks for the DCs, domain, search base, service account, team group,
-and access level, then for the service account password (not echoed).
 
-Then test a real account (exit 0 = allowed):
+## Who is an AD account
 
-    sudo ./Netbox/ldap/enable-ldap.sh --test
+A NetBox user in the `ldap-managed` group (created at its first AD login). AD can
+never log in to any other existing account, whatever its password state or
+letter case. Every AD login and every sync enforces: only the team group plus
+`ldap-managed`, no direct permissions, never superuser. The AD `objectGUID` is
+recorded. If an AD account is deleted and recreated with the same name, the old
+person's tokens and sessions are revoked.
 
-## Access levels
+## Access levels (explicit allowlist)
 
-| Level | Network data (DCIM, IPAM, circuits, tenancy, virtualization, VPN, wireless) |
+| Level | DCIM, IPAM, circuits, tenancy, virtualization, VPN, wireless |
 |---|---|
 | `ro` | view |
 | `rw` | view, add, change |
 | `rwd` | view, add, change, delete (separate permission) |
 
-Also view-only: change log, tags. Journal entries and image attachments follow
-the access level. Nothing else (no scripts, webhooks, users, plugins). To give a
-plugin access, add its app label to `PLUGIN_APPS` in `grant.py`. AD users never
-become superusers. Admins use the local account.
-
-## Rollback and disable
-
-- Every run snapshots `/etc/netbox` first. On any failure the exact previous
-  files, permissions and timer state are restored automatically.
-- Turn LDAP off: `sudo ./Netbox/ldap/enable-ldap.sh --disable`.
-  This deactivates AD users (API tokens stop working), deletes their sessions,
-  removes the managed permissions, and deletes the stored bind password and its backups.
-  Anonymous access stays off.
+Also view: change log, tags. Journal entries and image attachments follow the
+level. Nothing else: no scripts, webhooks, users or custom fields. netbox-subnet-map has no
+models: `ro` can open the Subnet Map tab, and `rw` can allocate.
 
 ## Revocation
 
 | Event | Effect |
 |---|---|
-| Removed from the AD group, disabled, locked, expired, wrong password | New login refused immediately |
-| Existing session and API tokens | Revoked within 15 minutes (`netbox-ldap-sync.timer`) |
-| Maximum session length | 8 hours |
+| Removed from the group, disabled, expired, deleted in AD | new login refused immediately; sessions deleted and tokens **disabled** within 15 min |
+| Back in the group | can log in again; old tokens stay disabled (create new ones) |
+| `--revoke USER` | blocked at once, without AD; tokens disabled, sessions deleted |
+| Team group deleted, renamed or moved in AD | all AD accounts revoked, sync exits 2. Re-run setup with the new group |
+| AD unreachable (all DCs) | nothing changes; new AD logins fail; existing sessions (max 8 h) and tokens keep working; sync exits 1 |
+| Someone edits a managed permission | repaired at the next sync, sync exits 3 |
 
-If AD is unreachable, the timer changes nothing.
+## Monitoring
 
-## Where things live
+`/var/lib/netbox-ldap/status.json` (world-readable, no secrets): result, time,
+`last_success`, per-DC probe result. Alert when `result` is not `ok`, when
+`last_success` is older than 1 h, or when `warning` is present (a DC is failing
+while another still works). `--status` applies those rules. The unit
+`netbox-ldap-sync.service` also fails with exit codes 1/2/3.
 
-| Path | Content |
-|---|---|
-| `/etc/netbox/auth.py` | LDAP on/off switch (present = on) |
-| `/etc/netbox/ldap_config.py` | settings + bind password (root:netbox 0640) |
-| `/etc/netbox/ldap-backup/` | last 3 snapshots (root 0700; contain the bind password) |
-| `/opt/netbox-company/ldap/` | helper scripts used by NetBox and the timer |
+## Rollback
 
-## Bootstrap, upgrade, restore
+Every run takes a snapshot: `/etc/netbox` files, the helper scripts, the systemd units, and the timer state.
+On any failure all of that is restored, LDAP libraries installed by the run are
+removed, NetBox is restarted and checked, and the managed permissions are
+rebuilt from the previous configuration (same content, new IDs). Steps that
+revoke users run last, in one database transaction. A rollback that cannot
+bring NetBox back exits with code 3.
 
-- `bootstrap.sh` and `upgrade.sh` keep an enabled setup working: Ansible reinstalls
-  the hash-checked libraries and the link. Run them only from a bundle that
-  contains this `ldap/` directory. An older bundle drops the LDAP hook.
-- `backup.sh` does not include `ldap_config.py` (it holds a secret, like
-  `configuration.py`). After a restore to a new server, run `enable-ldap.sh` again.
+## Restore and upgrade
+
+- `restore.sh` reconciles before NetBox starts. LDAP off on that server means
+  AD accounts are revoked and managed permissions removed. LDAP on means permissions
+  are re-applied and AD is checked.
+- `backup.sh` does not include `ldap_config.py` (it holds the bind password).
+  After a restore to a new server, run `enable-ldap.sh` again.
+- `bootstrap.sh` and `upgrade.sh` reinstall the hash-checked libraries and
+  helpers. Use a bundle that contains this `ldap/` directory.
 
 ## Known limits
 
-- A DC that is down fails over within seconds. A DC that accepts the
-  connection but never answers is not skipped: logins fail after about 15 s.
-  List the most reliable DC first.
-- A NetBox account with a local password is never reachable through AD, even
-  with the same name (case-insensitive). If an admin sets a local password on an
-  AD user, that user can no longer log in through AD.
-- Wheels are built for RHEL 9 / Python 3.12 by the `ldap-wheels` GitHub Action
-  and need the `openldap` RPM (client library) on the server.
+- A login can fail once per NetBox worker within about 5 s of the cached DC
+  dying. The retry fails over in about 3 s.
+- Locked accounts: new logins are refused by AD, but existing sessions are not
+  ended (a lockout is temporary). Expired passwords: same.
+- During a full AD outage, revocation is impossible except with `--revoke`.
+- Wheels are built for RHEL 9 / Python 3.12 by the `ldap-wheels` GitHub Action.
+  The server also needs the `openldap` RPM.

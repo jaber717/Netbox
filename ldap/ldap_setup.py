@@ -33,8 +33,8 @@ uris = [f"{scheme}://{dc}:{port}" for dc in args.dcs.split()]
 # Options applied to every NetBox LDAP connection. NEWCTX must stay last.
 options = [
     ("OPT_REFERRALS", 0),
-    ("OPT_NETWORK_TIMEOUT", 5),
-    ("OPT_TIMEOUT", 10),
+    ("OPT_NETWORK_TIMEOUT", 3),
+    ("OPT_TIMEOUT", 5),
     ("OPT_X_TLS_REQUIRE_CERT", "OPT_X_TLS_DEMAND"),
     ("OPT_X_TLS_PROTOCOL_MIN", "OPT_X_TLS_PROTOCOL_TLS1_2"),
     ("OPT_X_TLS_CACERTFILE", args.ca),
@@ -94,6 +94,8 @@ if len(found) != 1:
     fail(f"group '{args.group}': expected exactly 1 match, found {len(found)}")
 group_dn, attrs = found[0]
 group_cn = attrs["cn"][0].decode()
+if group_cn.lower() == "ldap-managed":
+    fail("the team group cannot be named ldap-managed (reserved)")
 if not group_dn.lower().endswith(args.base.lower()):
     fail(f"group {group_dn} is outside the search base {args.base}")
 group_type = int(attrs.get("groupType", [b"0"])[0])
@@ -104,20 +106,32 @@ print(f"OK: security group {group_dn}")
 opts = ",\n    ".join(f"ldap.{name}: {('ldap.' + v) if isinstance(v, str) and v.startswith('OPT_') else repr(v)}"
                        for name, v in options)
 config = f'''# Managed by ldap/enable-ldap.sh. Re-run the script instead of editing.
+import sys
+
 import ldap
-from django_auth_ldap.backend import populate_user
+from django.db.models.signals import post_save
+from django_auth_ldap.backend import ldap_error, populate_user
 from django_auth_ldap.config import LDAPSearch, NestedActiveDirectoryGroupType
+
+sys.path.insert(0, '/opt/netbox-company/ldap')
+import nb_ldap_policy as policy  # noqa: E402
+from users.models import User  # noqa: E402
 
 NB_TEAM_GROUP = {group_cn!r}
 NB_TEAM_DN = {group_dn!r}
 NB_ACCESS = {args.access!r}
+NB_URIS = {uris!r}
 
-AUTH_LDAP_SERVER_URI = {" ".join(uris)!r}
-AUTH_LDAP_START_TLS = {start_tls}
-LDAP_CA_CERT_FILE = {args.ca!r}
 AUTH_LDAP_CONNECTION_OPTIONS = {{
     {opts},
 }}
+policy.configure(uris=NB_URIS, start_tls={start_tls}, options=AUTH_LDAP_CONNECTION_OPTIONS,
+                 team=NB_TEAM_GROUP, team_dn=NB_TEAM_DN, access=NB_ACCESS)
+
+# First DC that passes a bounded TLS probe (hung, dropped, refused, unresolvable or bad-certificate DCs are skipped).
+AUTH_LDAP_SERVER_URI = policy.server_uri
+AUTH_LDAP_START_TLS = {start_tls}
+LDAP_CA_CERT_FILE = {args.ca!r}
 AUTH_LDAP_BIND_DN = {args.bind!r}
 AUTH_LDAP_BIND_PASSWORD = {password!r}
 
@@ -135,15 +149,9 @@ AUTH_LDAP_FIND_GROUP_PERMS = False
 AUTH_LDAP_ALWAYS_UPDATE_USER = True
 AUTH_LDAP_CACHE_TIMEOUT = 0
 
-
-def _refuse_local_accounts(sender, user, ldap_user, **kwargs):
-    # An AD name must never log in to a local account such as "admin".
-    # django-auth-ldap matches usernames case-insensitively; local accounts have a usable password.
-    if user.pk and user.has_usable_password():
-        raise ldap_user.AuthenticationFailed("a local account with this name exists")
-
-
-populate_user.connect(_refuse_local_accounts, weak=False, dispatch_uid="netbox-ldap-local-guard")
+populate_user.connect(policy.on_populate, weak=False, dispatch_uid="netbox-ldap-populate")
+post_save.connect(policy.on_user_saved, sender=User, weak=False, dispatch_uid="netbox-ldap-enforce")
+ldap_error.connect(policy.forget_healthy, weak=False, dispatch_uid="netbox-ldap-failover")
 '''
 with open(args.out, "w", encoding="utf-8") as handle:
     handle.write(config)

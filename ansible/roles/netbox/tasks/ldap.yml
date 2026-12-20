@@ -1,6 +1,26 @@
 ---
 # LDAP is enabled and configured only by ldap/enable-ldap.sh (state: /etc/netbox/auth.py).
 # Bootstrap, upgrade and re-runs only keep an enabled setup working.
+# Helper scripts are installed on every run (inert while LDAP is off) so that a restore
+# can always reconcile AD accounts, even on a server where LDAP was never enabled.
+- name: Install LDAP helper directory
+  ansible.builtin.file:
+    path: /opt/netbox-company/ldap
+    state: directory
+    owner: root
+    group: netbox
+    mode: "0750"
+
+- name: Install LDAP helper scripts
+  ansible.builtin.copy:
+    src: "{{ bundle_root }}/ldap/{{ item }}"
+    dest: "/opt/netbox-company/ldap/{{ item }}"
+    remote_src: true
+    owner: root
+    group: netbox
+    mode: "0640"
+  loop: [nb_ldap_policy.py, grant.py, sync.py, verify.py, test_login.py]
+
 - name: Check whether LDAP is enabled
   ansible.builtin.stat:
     path: /etc/netbox/auth.py

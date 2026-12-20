@@ -1,5 +1,5 @@
 [Unit]
-Description=Revoke NetBox access for users removed from the AD team group
+Description=NetBox AD revocation and enforcement (exit 1 AD unreachable, 2 team group missing, 3 permission drift repaired)
 After=netbox.service
 
 [Service]
@@ -7,6 +7,8 @@ Type=oneshot
 User=netbox
 Group=netbox
 WorkingDirectory=/opt/netbox/netbox
-ExecStart=/opt/netbox/venv/bin/python /opt/netbox/netbox/manage.py shell -v 0 -c "exec(open('/opt/netbox-company/ldap/sync.py').read())"
+# Same lock as enable-ldap.sh, so a sync never runs during enable, disable or reconfiguration.
+ExecStart=/usr/bin/flock -w 300 /var/lib/netbox-ldap/lock /opt/netbox/venv/bin/python /opt/netbox/netbox/manage.py shell -v 0 -c "exec(open('/opt/netbox-company/ldap/sync.py').read())"
+TimeoutStartSec=15min
 PrivateTmp=true
 NoNewPrivileges=true

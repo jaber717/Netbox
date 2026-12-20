@@ -48,5 +48,13 @@ rsync -aHAX -- "${STAGING}/files/etc/netbox/" /etc/netbox/
 rsync -aHAX -- "${STAGING}/files/var/lib/netbox/media/" /var/lib/netbox/media/
 rsync -aHAX -- "${STAGING}/files/opt/netbox-company/" /opt/netbox-company/
 restorecon -RF /etc/netbox /var/lib/netbox /opt/netbox-company
+# Before NetBox starts: AD accounts in the restored database must match this server's LDAP state:
+# LDAP off -> revoke them and remove managed permissions; LDAP on -> re-apply permissions and sync.
+if [[ -f /opt/netbox-company/ldap/sync.py ]]; then
+  if ! NB_SYNC_MODE=reconcile runuser -u netbox -- /opt/netbox/venv/bin/python /opt/netbox/netbox/manage.py \
+      shell -v 0 -c "exec(open('/opt/netbox-company/ldap/sync.py').read())"; then
+    echo "WARNING: LDAP reconcile after restore failed; see /var/lib/netbox-ldap/status.json and re-run enable-ldap.sh or --disable" >&2
+  fi
+fi
 systemctl start netbox netbox-rq nginx
 /usr/local/sbin/netbox-acceptance

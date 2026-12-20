@@ -10,9 +10,10 @@ name = os.environ['NB_USER']
 password = getpass.getpass(f'Password for {name}: ')
 user = authenticate(RequestFactory().post('/login/'), username=name, password=password)
 if user is None or not user.is_active:
-    sys.exit('DENIED: wrong password, not in the team group, disabled in AD, or name taken by a local account')
+    sys.exit('DENIED: wrong password, not in the team group, disabled/expired in AD, blocked, '
+             'or the name belongs to a local NetBox account')
 if getattr(user, 'backend', '') != 'netbox.authentication.LDAPBackend':
     sys.exit(f'DENIED via AD: "{name}" logged in as a local account, not through AD')
 perms = {a: user.has_perm(f'dcim.{a}_device') for a in ('view', 'add', 'change', 'delete')}
-print(f'ALLOWED: {user.username} groups={list(user.groups.values_list("name", flat=True))} '
+print(f'ALLOWED: {user.username} groups={sorted(user.groups.values_list("name", flat=True))} '
       f'superuser={user.is_superuser} devices={perms}')

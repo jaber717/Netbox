@@ -1,86 +1,117 @@
-# Revokes NetBox access for AD users who left the team group, were disabled or deleted.
-# Runs inside NetBox every 15 minutes (netbox-ldap-sync.timer) and on --disable.
-# A revoked user is deactivated (API tokens stop working) and their sessions are deleted.
-# If AD is unreachable nothing is changed.
+# AD revocation and enforcement. Runs inside NetBox.
+#
+#   (default)        every 15 min from netbox-ldap-sync.timer
+#   NB_SYNC_MODE=off           LDAP off (disable, or restore onto a server without LDAP):
+#                              revoke every AD account and remove managed permissions, one transaction
+#   NB_SYNC_MODE=revoke NB_USER=x   emergency revocation of one account, no AD needed
+#   NB_SYNC_MODE=reconcile     after a database restore: re-apply permissions, then sync
+#
+# Exit codes: 0 ok, 1 AD unreachable / AD error (nothing changed), 2 team group missing in AD
+# (all AD accounts revoked), 3 drift repaired (managed permissions were changed by someone).
 import os
 import sys
 
-from django.conf import settings
-from django.contrib.sessions.models import Session
-from django.utils import timezone
+import ldap
+from django.db import transaction
 
 from users.models import User
 
+sys.path.insert(0, '/opt/netbox-company/ldap')
+import nb_ldap_policy as policy  # noqa: E402
 
-def kill_sessions(users):
-    ids = {str(u.pk) for u in users}
-    if not ids:
-        return 0
-    if settings.SESSION_ENGINE != 'django.contrib.sessions.backends.db':
-        print(f'WARN: sessions are not in the database ({settings.SESSION_ENGINE}); not deleted')
-        return 0
-    killed = 0
-    for session in Session.objects.filter(expire_date__gt=timezone.now()).iterator():
-        if session.get_decoded().get('_auth_user_id') in ids:
-            session.delete()
-            killed += 1
-    return killed
+mode = os.environ.get('NB_SYNC_MODE', 'sync')
+ad_accounts = User.objects.filter(groups__name=policy.MARKER).order_by('username')
 
 
-def ad_users(team):
-    # AD-backed users: mirrored into the team group, no local password.
-    return [u for u in User.objects.filter(groups__name=team) if not u.has_usable_password()]
+def finish(code, result, **fields):
+    policy.write_status(result=result, mode=mode, **fields)
+    print(f"{'OK' if code == 0 else 'FAIL'}: {result} {fields or ''}".rstrip())
+    sys.exit(code)
 
 
-if os.environ.get('NB_SYNC_MODE') == 'revoke-all':
-    users = ad_users(os.environ['NB_TEAM'])
-    User.objects.filter(pk__in=[u.pk for u in users]).update(is_active=False)
-    print(f'OK: deactivated {len(users)} AD users, deleted {kill_sessions(users)} sessions')
+if mode == 'revoke':
+    user = ad_accounts.filter(username__iexact=os.environ['NB_USER']).first()
+    if user is None:
+        sys.exit(f"FAIL: {os.environ['NB_USER']} is not an AD account in NetBox (local accounts are not touched)")
+    tokens, sessions = policy.revoke(user, 'emergency revocation')
+    print(f'OK: {user.username} revoked: {tokens} tokens disabled, {sessions} sessions deleted')
     sys.exit(0)
+
+if mode == 'off' or (mode == 'reconcile' and not os.path.exists('/etc/netbox/auth.py')):
+    with transaction.atomic():
+        revoked = [u for u in ad_accounts if u.is_active or u.tokens.filter(enabled=True).exists()]
+        for user in revoked:
+            policy.revoke(user, 'LDAP is off')
+        removed = policy.remove_permissions()
+    finish(0, 'ok', ldap='off', revoked=[u.username for u in revoked], permissions_removed=removed)
 
 if not os.path.exists('/etc/netbox/auth.py'):
-    print('LDAP is disabled; nothing to do')
+    print('LDAP is off; nothing to do')
     sys.exit(0)
 
-import ldap  # noqa: E402
 from django_auth_ldap.backend import ldap_error  # noqa: E402
 
 from netbox.authentication import LDAPBackend  # noqa: E402
 
 backend = LDAPBackend()
 s = backend.settings
-team_dn = s.REQUIRE_GROUP
-team = next(iter(s.MIRROR_GROUPS))
+team, access = policy.cfg('team'), policy.cfg('access')
 
+# 1. Every DC, reported separately, so a single bad DC raises an alert even when logins still work.
+dcs = {uri: policy.probe(uri) or 'ok' for uri in policy.cfg('uris')}
+healthy = [uri for uri, state in dcs.items() if state == 'ok']
+if not healthy:
+    finish(1, 'AD_UNREACHABLE', dcs=dcs, note='nothing changed; new AD logins fail; local admin works')
+
+# 2. Team group must still exist. Missing means deleted, renamed or moved: logins already fail,
+#    so existing sessions and tokens are revoked too.
 try:
-    conn = ldap.initialize(s.SERVER_URI)
-    for option, value in s.CONNECTION_OPTIONS.items():
-        conn.set_option(option, value)
-    if s.START_TLS:
-        conn.start_tls_s()
+    conn = policy.new_connection(healthy[0])
     conn.simple_bind_s(s.BIND_DN, s.BIND_PASSWORD)
-    conn.search_s(team_dn, ldap.SCOPE_BASE, '(objectClass=group)', ['1.1'])
+    conn.search_s(policy.cfg('team_dn'), ldap.SCOPE_BASE, '(objectClass=group)', ['1.1'])
+except ldap.NO_SUCH_OBJECT:
+    revoked = [u.username for u in ad_accounts if u.is_active]
+    for user in ad_accounts.filter(is_active=True):
+        policy.revoke(user, 'team group missing in AD')
+    finish(2, 'TEAM_GROUP_MISSING', dcs=dcs, revoked=revoked,
+           note='group deleted, renamed or moved: re-run enable-ldap.sh with the new group')
 except ldap.LDAPError as exc:
-    sys.exit(f'FAIL: AD check failed, nothing changed: {exc}')
+    finish(1, 'AD_ERROR', dcs=dcs, error=str(exc), note='nothing changed')
 
+# 3. Managed permissions must match exactly; repair drift (fail closed) and alert.
+drift = policy.permission_problems(team, access)
+if mode == 'reconcile' or drift:
+    policy.apply_permissions(team, access)
+
+# 4. Every AD account: re-read from AD. populate_user saves the user, which enforces
+#    groups, direct permissions, superuser flag and identity (objectGUID).
 errors = []
 ldap_error.connect(lambda **kw: errors.append(kw.get('exception')), weak=False, dispatch_uid='netbox-ldap-sync')
-
-revoked = []
-checked = 0
-for user in ad_users(team):
+blocked = policy.blocked_users()
+revoked, checked = [], 0
+for user in ad_accounts:
+    if user.username.lower() in blocked:
+        if user.is_active or user.tokens.filter(enabled=True).exists():
+            policy.revoke(user, 'blocked')
+            revoked.append(user.username)
+        continue
     if not user.is_active:
         continue
     checked += 1
     result = backend.populate_user(user.username)
     if errors:
-        sys.exit(f'FAIL: AD error while checking {user.username}, stopping: {errors[0]}')
-    if result is None:  # deleted or disabled in AD
-        User.objects.filter(pk=user.pk).update(is_active=False)
+        finish(1, 'AD_ERROR', dcs=dcs, error=str(errors[0]), checked=checked, revoked=revoked,
+               note='stopped; accounts already processed keep their result')
     user.refresh_from_db()
-    if not user.is_active:  # removed from the team group (is_active follows membership)
-        revoked.append(user)
+    if result is None or not user.is_active:  # deleted, disabled, expired, or left the team group
+        policy.revoke(user, 'no longer allowed by AD')
+        revoked.append(user.username)
 
-killed = kill_sessions(revoked)
-names = ', '.join(u.username for u in revoked) or '-'
-print(f'OK: checked {checked}, revoked {len(revoked)} [{names}], deleted {killed} sessions')
+local_in_team = list(User.objects.filter(groups__name=team).exclude(groups__name=policy.MARKER)
+                     .values_list('username', flat=True))
+fields = dict(dcs=dcs, checked=checked, revoked=revoked, local_accounts_in_team_group=local_in_team)
+if drift and mode != 'reconcile':
+    finish(3, 'PERMISSION_DRIFT_REPAIRED', drift=drift, **fields)
+if len(healthy) < len(dcs):
+    finish(0, 'ok', warning='some DCs failed the probe', **fields)
+finish(0, 'ok', **fields)
