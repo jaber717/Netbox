@@ -44,6 +44,8 @@ jobs:
         run: |
           curl -fsSL https://github.com/netbox-community/netbox/archive/refs/tags/v4.6.9.tar.gz | tar -xz
           python3.12 -m venv /tmp/nb
+          # psycopg[c] needs pg_config to compile; this runtime has no build tools, so use the binary build
+          sed -i 's/psycopg\[c,pool\]/psycopg[binary,pool]/' netbox-4.6.9/requirements.txt
           /tmp/nb/bin/pip install -q -r netbox-4.6.9/requirements.txt
           /tmp/nb/bin/pip install --no-index --no-deps --require-hashes --find-links wheels -r wheels/requirements.txt
           /tmp/nb/bin/pip check
