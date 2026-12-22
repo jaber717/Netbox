@@ -1,5 +1,6 @@
 # Checks the running LDAP setup, including the effective permissions of every AD account.
 # Runs inside NetBox. Exit 1 on any FAIL.
+import importlib
 import os
 import stat
 import sys
@@ -36,8 +37,11 @@ check('LDAP backend active', 'netbox.authentication.LDAPBackend' in settings.REM
 check('sessions expire within 8h', settings.SESSION_COOKIE_AGE <= 28800, settings.SESSION_COOKIE_AGE)
 check('sessions stored in the database (revocable)',
       settings.SESSION_ENGINE == 'django.contrib.sessions.backends.db', settings.SESSION_ENGINE)
-check('TLS on every DC', s.START_TLS or all(u.startswith('ldaps://') for u in policy.cfg('uris')))
-check('certificate + hostname validation enforced', opts.get(ldap.OPT_X_TLS_REQUIRE_CERT) == ldap.OPT_X_TLS_DEMAND)
+if getattr(importlib.import_module('netbox.ldap_config'), 'NB_PLAINTEXT', False):
+    print('WARN  LDAP is NOT encrypted (--plaintext): AD passwords cross the network in clear text')
+else:
+    check('TLS on every DC', s.START_TLS or all(u.startswith('ldaps://') for u in policy.cfg('uris')))
+    check('certificate + hostname validation enforced', opts.get(ldap.OPT_X_TLS_REQUIRE_CERT) == ldap.OPT_X_TLS_DEMAND)
 check('connection timeouts bounded',
       0 < opts.get(ldap.OPT_NETWORK_TIMEOUT, 0) <= 5 and 0 < opts.get(ldap.OPT_TIMEOUT, 0) <= 10)
 check('DC failover selector in use', s.SERVER_URI is policy.server_uri)

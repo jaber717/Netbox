@@ -33,18 +33,21 @@ UNITS=(netbox-ldap-sync.service netbox-ldap-sync.timer)
 HELPERS=(nb_ldap_policy.py grant.py sync.py verify.py test_login.py)
 ETC_FILES=(configuration.py ldap_config.py auth.py ldap_blocked)
 PORT=389
+PLAINTEXT=0
+TLSOPT=0             # --ldaps or --ca given
 CA=/etc/pki/tls/certs/ca-bundle.crt
 MODE=enable
 TARGET=""
 
 usage() {
-  echo "Usage: sudo $0 [--ldaps] [--ca FILE] | --test | --status | --revoke USER | --unblock USER | --disable" >&2
+  echo "Usage: sudo $0 [--ldaps] [--ca FILE] [--plaintext] | --test | --status | --revoke USER | --unblock USER | --disable" >&2
   exit 2
 }
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --ldaps) PORT=636 ;;
-    --ca) [[ $# -ge 2 ]] || usage; CA="$(realpath -e -- "$2")"; shift ;;
+    --ldaps) PORT=636; TLSOPT=1 ;;
+    --plaintext) PLAINTEXT=1 ;;
+    --ca) [[ $# -ge 2 ]] || usage; CA="$(realpath -e -- "$2")"; TLSOPT=1; shift ;;
     --test) MODE="test" ;;
     --status) MODE="status" ;;
     --disable) MODE="disable" ;;
@@ -56,6 +59,8 @@ done
 
 die() { echo "FAIL: $*" >&2; exit 1; }
 say() { echo "== $*"; }
+
+(( PLAINTEXT && TLSOPT )) && die "--plaintext cannot be combined with --ldaps or --ca"
 
 [[ ${EUID} -eq 0 ]] || die "run with sudo"
 [[ -x "${PY}" && -f "${CONF}" && -d /opt/netbox-company ]] || die "managed NetBox install not found"
@@ -261,6 +266,9 @@ do_status() {
   [[ -e "${FLAG}" ]] || { echo "LDAP is disabled"; exit 0; }
   [[ -s "${f}" ]] || die "no sync has run yet"
   cat "${f}"; echo
+  if grep -q '^NB_PLAINTEXT = True$' "${LDAPCONF}" 2>/dev/null; then
+    echo "WARNING: LDAP is not encrypted (--plaintext)"
+  fi
   "${PY}" - "${f}" <<'EOF'
 import json, sys
 from datetime import datetime, timezone
@@ -281,7 +289,14 @@ do_enable() {
   install_helpers
 
   local dcs domain base bind group access input
-  say "NetBox AD setup (port ${PORT}, TLS required, CA ${CA})"
+  local mode=()
+  if (( PLAINTEXT )); then
+    mode=(--plaintext)
+    say "NetBox AD setup (port ${PORT}, NO ENCRYPTION)"
+    echo "WARNING: AD passwords, including the service account, cross the network in clear text." >&2
+  else
+    say "NetBox AD setup (port ${PORT}, TLS required, CA ${CA})"
+  fi
   read -rp "Domain controller FQDNs, most reliable first, space separated: " dcs
   read -rp "AD domain (example: corp.local): " domain
   [[ -n "${dcs}" && -n "${domain}" ]] || die "empty value"
@@ -296,7 +311,7 @@ do_enable() {
   # Probe every DC with TLS, bind and group checks. Prompts for the password itself.
   local new_ldap; new_ldap="$(tmp)"
   "${PY}" "${HERE}/ldap_setup.py" --out "${new_ldap}" --port "${PORT}" --ca "${CA}" \
-    --dcs "${dcs}" --base "${base}" --bind "${bind}" --group "${group}" --access "${access}" \
+    --dcs "${dcs}" --base "${base}" --bind "${bind}" --group "${group}" --access "${access}" "${mode[@]}" \
     || die "nothing was changed"
   NB_CHECK_TEAM="$(team_of "${new_ldap}")" nb grant.py || die "nothing was changed"
 

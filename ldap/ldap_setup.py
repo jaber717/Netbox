@@ -2,6 +2,7 @@
 
 Nothing is written unless every DC passes TLS (certificate and hostname), the
 service account binds, and the group is a single AD security group.
+--plaintext skips TLS entirely and must be chosen explicitly.
 """
 import argparse
 import getpass
@@ -23,11 +24,12 @@ def fail(message):
 parser = argparse.ArgumentParser()
 for name in ("out", "port", "ca", "dcs", "base", "bind", "group", "access"):
     parser.add_argument(f"--{name}", required=True)
+parser.add_argument("--plaintext", action="store_true")
 args = parser.parse_args()
 
 port = int(args.port)
 scheme = "ldaps" if port == 636 else "ldap"
-start_tls = port != 636
+start_tls = port != 636 and not args.plaintext
 uris = [f"{scheme}://{dc}:{port}" for dc in args.dcs.split()]
 
 # Options applied to every NetBox LDAP connection. NEWCTX must stay last.
@@ -40,6 +42,8 @@ options = [
     ("OPT_X_TLS_CACERTFILE", args.ca),
     ("OPT_X_TLS_NEWCTX", 0),
 ]
+if args.plaintext:  # no TLS context at all: a missing CA file must not matter
+    options = [o for o in options if not o[0].startswith("OPT_X_TLS")]
 
 
 def value(v):
@@ -66,12 +70,17 @@ for uri in uris:
     try:
         c = connect(uri)
     except ldap.INVALID_CREDENTIALS:
-        fail(f"{uri}: TLS is fine, but the service account or password is wrong")
+        fail(f"{uri}: connected, but the service account or password is wrong")
+    except ldap.STRONG_AUTH_REQUIRED:
+        fail(f"{uri}: the DC refuses unencrypted logins (LDAP signing required). TLS is the only option.")
+    except ldap.CONFIDENTIALITY_REQUIRED:
+        fail(f"{uri}: the server requires encryption for logins. TLS is the only option.")
     except ldap.LDAPError as exc:
         info = exc.args[0] if exc.args and isinstance(exc.args[0], dict) else {}
-        fail(f"{uri}: {info.get('desc', exc)} {info.get('info', '')}\n"
-             "  Check: name matches the DC certificate, port open, CA trusted (--ca FILE).")
-    print(f"OK: TLS + bind {uri}")
+        hint = ("port open, name or IP correct." if args.plaintext
+                else "name matches the DC certificate, port open, CA trusted (--ca FILE).")
+        fail(f"{uri}: {info.get('desc', exc)} {info.get('info', '')}\n  Check: {hint}")
+    print(f"OK: {'UNENCRYPTED' if args.plaintext else 'TLS +'} bind {uri}")
     conn = conn or c
 
 try:
@@ -120,6 +129,7 @@ from users.models import User  # noqa: E402
 NB_TEAM_GROUP = {group_cn!r}
 NB_TEAM_DN = {group_dn!r}
 NB_ACCESS = {args.access!r}
+NB_PLAINTEXT = {args.plaintext}
 NB_URIS = {uris!r}
 
 AUTH_LDAP_CONNECTION_OPTIONS = {{
@@ -128,10 +138,10 @@ AUTH_LDAP_CONNECTION_OPTIONS = {{
 policy.configure(uris=NB_URIS, start_tls={start_tls}, options=AUTH_LDAP_CONNECTION_OPTIONS,
                  team=NB_TEAM_GROUP, team_dn=NB_TEAM_DN, access=NB_ACCESS)
 
-# First DC that passes a bounded TLS probe (hung, dropped, refused, unresolvable or bad-certificate DCs are skipped).
+# First DC that passes a bounded probe (hung, dropped, refused, unresolvable or bad-certificate DCs are skipped).
 AUTH_LDAP_SERVER_URI = policy.server_uri
 AUTH_LDAP_START_TLS = {start_tls}
-LDAP_CA_CERT_FILE = {args.ca!r}
+{'' if args.plaintext else f'LDAP_CA_CERT_FILE = {args.ca!r}'}
 AUTH_LDAP_BIND_DN = {args.bind!r}
 AUTH_LDAP_BIND_PASSWORD = {password!r}
 

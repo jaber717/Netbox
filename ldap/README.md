@@ -1,7 +1,7 @@
 # AD login for NetBox
 
 Only members of one AD security group (nested groups included) can log in.
-TLS is mandatory (389 + StartTLS, or 636 with `--ldaps`). The local break-glass
+TLS is the default (389 + StartTLS, or 636 with `--ldaps`). The local break-glass
 admin and local service accounts (for example `svc-panos`) are never reachable through AD.
 
 ## Commands
@@ -14,7 +14,13 @@ admin and local service accounts (for example `svc-panos`) are never reachable t
     sudo ./Netbox/ldap/enable-ldap.sh --unblock USER
     sudo ./Netbox/ldap/enable-ldap.sh --disable
 
-Options: `--ldaps`, `--ca FILE` (default: system CA bundle).
+Options: `--ldaps`, `--ca FILE` (default: system CA bundle), `--plaintext`.
+
+`--plaintext` (port 389, no encryption) is for a directory that has no certificate.
+Every AD password, including the service account's, is then readable on the
+network path between NetBox and the DC. Get security approval first, and move to
+TLS by re-running without the flag once the DC has a certificate. It does not work
+if the DC requires LDAP signing.
 
 ## Who is an AD account
 
