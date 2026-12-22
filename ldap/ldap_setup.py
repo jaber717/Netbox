@@ -6,6 +6,7 @@ service account binds, and the group is a single AD security group.
 """
 import argparse
 import getpass
+import re
 import sys
 
 import ldap
@@ -50,6 +51,29 @@ def value(v):
     return getattr(ldap, v) if isinstance(v, str) and v.startswith("OPT_") else v
 
 
+# AD puts the real reason in the diagnostic message: "... data 52e, v4563".
+AD_BIND_ERRORS = {
+    "525": "account not found (check the name format)",
+    "52e": "wrong password",
+    "530": "logon not allowed at this time",
+    "531": "logon not allowed from this computer",
+    "532": "password expired",
+    "533": "account disabled",
+    "701": "account expired",
+    "773": "user must change password at next logon (clear that option)",
+    "775": "account locked out",
+}
+
+
+def bind_reason(exc):
+    info = exc.args[0] if exc.args and isinstance(exc.args[0], dict) else {}
+    found = re.search(r"data ([0-9a-fA-F]+)", str(info.get("info", "")))
+    if not found:
+        return "wrong account or password (no AD reason code)"
+    code = found.group(1).lower()
+    return f"{AD_BIND_ERRORS.get(code, 'unknown reason')} [data {code}]"
+
+
 password = getpass.getpass("Service account password: ")
 if not password:
     fail("empty password")
@@ -69,8 +93,8 @@ conn = None
 for uri in uris:
     try:
         c = connect(uri)
-    except ldap.INVALID_CREDENTIALS:
-        fail(f"{uri}: connected, but the service account or password is wrong")
+    except ldap.INVALID_CREDENTIALS as exc:
+        fail(f"{uri}: connected, but AD rejected the login: {bind_reason(exc)}\n  Sent as: {args.bind}")
     except ldap.STRONG_AUTH_REQUIRED:
         fail(f"{uri}: the DC refuses unencrypted logins (LDAP signing required). TLS is the only option.")
     except ldap.CONFIDENTIALITY_REQUIRED:
